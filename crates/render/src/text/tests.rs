@@ -1053,6 +1053,48 @@ fn upright_mapping_round_trips() {
 }
 
 #[test]
+fn whole_words_ignore_neighbours_in_scripts_written_without_spaces() {
+    // "台北市的PDF檔案" in one run: Chinese writes no spaces between words, so "台北" is a
+    // whole word inside "台北市" and "PDF" inside "的PDF檔", as Acrobat finds them with Whole
+    // words only on. A Latin neighbour still bounds: "cat" is not a whole word in "category".
+    let mut v = Vec::new();
+    word(&mut v, "台北市的PDF檔案", 10.0, 10.0, 6.0);
+    word(&mut v, "category", 74.0, 10.0, 6.0);
+    let t = layout(v);
+    assert_eq!(t.plain_text(), "台北市的PDF檔案 category");
+    assert_eq!(t.find_opts("台北", false, true), vec![0..2], "a word inside a longer run of ideographs");
+    assert_eq!(t.find_opts("北市", false, true), vec![1..3]);
+    assert_eq!(t.find_opts("PDF", false, true), vec![4..7], "Latin between ideographs");
+    assert_eq!(t.find_opts("pdf檔", false, true), vec![4..8]);
+    assert!(t.find_opts("cat", false, true).is_empty(), "Latin neighbours still bound a word");
+    assert_eq!(t.find_opts("category", false, true), vec![9..17]);
+    // Thai and Japanese kana are written without spaces too.
+    let mut v = Vec::new();
+    word(&mut v, "ภาษาไทย", 10.0, 30.0, 6.0);
+    word(&mut v, "ひらがなとカタカナ", 62.0, 30.0, 6.0);
+    let t = layout(v);
+    assert_eq!(t.find_opts("ไทย", false, true), vec![4..7]);
+    assert_eq!(t.find_opts("カタカナ", false, true), vec![12..16]);
+}
+
+/// #2075 review: digits still bound a whole word in those scripts (๑ is not a word inside
+/// the number ๑๒), and letters from the later Myanmar and Han blocks don't.
+#[test]
+fn whole_words_in_unspaced_scripts_keep_digits_and_later_blocks() {
+    let one = |text: &str| {
+        let mut v = Vec::new();
+        word(&mut v, text, 10.0, 10.0, 6.0);
+        layout(v)
+    };
+    assert!(one("๑๒").find_opts("๑", false, true).is_empty(), "a Thai digit beside it bounds");
+    assert!(one("台北3").find_opts("台北", false, true).is_empty(), "so does an ASCII digit");
+    // Myanmar Extended-A (U+AA60), Myanmar Extended-B (U+A9E0), CJK Extension H (U+31350).
+    for text in ["\u{AA60}PDF", "\u{A9E0}PDF", "\u{31350}PDF"] {
+        assert_eq!(one(text).find_opts("PDF", false, true), vec![1..4], "{text}");
+    }
+}
+
+#[test]
 fn turkish_dotted_and_dotless_i_match_in_any_case() {
     // "İSTANBUL IRMAK KIŞ" on one line: each word typed in lower case must find it, and the
     // reverse. `to_lowercase` alone made `İ` two characters and left `ı` unmatched.
@@ -1079,6 +1121,33 @@ fn turkish_dotted_and_dotless_i_match_in_any_case() {
     assert_eq!(lower.find("İSTANBUL"), vec![0..8]);
     assert_eq!(lower.find("IRMAK"), vec![8..13]);
     assert_eq!(lower.find("KIŞ"), vec![13..16]);
+}
+
+/// Find and replace matches a paragraph's text with the find bar's own rules: the same
+/// matches as the page search, as byte ranges of the text (multi-byte letters included).
+#[test]
+fn text_search_agrees_with_the_page_search() {
+    let mut v = Vec::new();
+    word(&mut v, "İSTANBUL", 10.0, 10.0, 7.0);
+    word(&mut v, "cat", 80.0, 10.0, 7.0);
+    word(&mut v, "Cats", 110.0, 10.0, 7.0);
+    word(&mut v, "cat.", 150.0, 10.0, 7.0);
+    let page = layout(v);
+    let text = page.plain_text();
+    assert_eq!(text, "İSTANBUL cat Cats cat.");
+    for (needle, case, whole) in
+        [("cat", false, false), ("cat", true, false), ("cat", false, true), ("istanbul cat", false, false), ("CATS", true, true)]
+    {
+        let glyphs: Vec<String> = page.find_opts(needle, case, whole).into_iter().map(|r| page.text_of(r)).collect();
+        let bytes: Vec<&str> = find_in_text(&text, needle, case, whole, usize::MAX).into_iter().filter_map(|r| text.get(r)).collect();
+        assert_eq!(glyphs, bytes, "{needle:?} case {case} whole {whole}");
+    }
+    assert_eq!(find_in_text(&text, "cat", false, true, usize::MAX), vec![10..13, 19..22]);
+    assert_eq!(find_in_text(&text, "istanbul", false, false, usize::MAX), vec![0..9], "İ is two bytes");
+    assert_eq!(find_in_text("a\n  b", "a b", false, false, usize::MAX), vec![0..5], "any whitespace run is one space");
+    assert_eq!(find_in_text("cat cat", "cat", false, false, 1), vec![0..3]);
+    assert!(find_in_text("cat", "   ", false, false, usize::MAX).is_empty());
+    assert!(find_in_text("cat", "cat", false, false, 0).is_empty());
 }
 
 #[test]
@@ -1213,7 +1282,7 @@ fn a_match_ending_on_a_separator_stops_before_the_next_glyph() {
         let mut space_before = vec![false; 10];
         space_before[5] = !line_break;
         let line_of = (0..10).map(|i| u32::from(line_break && i >= 5)).collect();
-        let page = PageText { glyphs: glyphs.clone(), line_of, space_before };
+        let page = PageText { glyphs: glyphs.clone(), line_of, space_before, truncated: false };
         let plain = if line_break { "quick\nbrown" } else { "quick brown" };
         assert_eq!(page.plain_text(), plain);
         assert_eq!(page.find("quick "), vec![0..5]);
@@ -1238,7 +1307,7 @@ fn phrase_search_ignores_repeated_spaces() {
     v.push(g(" ", 52.0, 10.0, 58.0));
     word(&mut v, "brown", 58.0, 10.0, 6.0);
     let n = v.len();
-    let t = PageText { glyphs: v, line_of: vec![0; n], space_before: vec![false; n] };
+    let t = PageText { glyphs: v, line_of: vec![0; n], space_before: vec![false; n], truncated: false };
     assert_eq!(t.plain_text(), "quick  brown");
     assert_eq!(t.find("quick brown"), vec![0..12]);
     assert_eq!(t.find("quick  brown"), vec![0..12], "the query's own run of spaces is collapsed too");
@@ -1354,6 +1423,197 @@ fn two_columns_read_left_then_right_even_if_drawn_interleaved() {
     assert_eq!(t.plain_text(), "Left1\nLeft2\nRight1\nRight2");
 }
 
+/// Runs on one baseline read as one line, left to right, with a space at the gap between them, however they were
+/// drawn and whatever their sizes. Columns of several lines still read one after the other.
+#[test]
+fn runs_on_one_baseline_read_as_one_line_in_any_drawing_order() {
+    // Glyphs of `h` pt on the baseline `base`, 0.6 em apart.
+    let sized = |v: &mut Vec<TextGlyph>, s: &str, x: f32, base: f32, h: f32| {
+        for (i, c) in s.chars().enumerate() {
+            let x0 = x + i as f32 * h * 0.6;
+            v.push(em_box(&c.to_string(), x0, base - 0.8 * h, x0 + h * 0.6, base + 0.2 * h));
+        }
+    };
+    // The second word drawn first, three and a half heights to the right of the first.
+    let mut v = Vec::new();
+    sized(&mut v, "second", 160.0, 100.0, 14.0);
+    sized(&mut v, "first", 90.0, 100.0, 14.0);
+    let t = layout(v);
+    assert_eq!(t.plain_text(), "first second");
+    assert_eq!(t.line_rects(0..t.glyphs.len()).len(), 1, "one line, one highlight");
+    // A 9 pt label, a 14 pt word and a 9 pt note on one baseline.
+    let mut v = Vec::new();
+    sized(&mut v, "11", 40.0, 100.0, 9.0);
+    sized(&mut v, "hidden", 90.0, 100.0, 14.0);
+    sized(&mut v, "note", 170.0, 100.0, 9.0);
+    assert_eq!(layout(v).plain_text(), "11 hidden note");
+    // A label beside two columns of two lines: the label joins the first line of the left column, and the
+    // columns keep their own lines.
+    let mut v = Vec::new();
+    sized(&mut v, "07", 40.0, 100.0, 9.0);
+    sized(&mut v, "leftone", 90.0, 100.0, 12.0);
+    sized(&mut v, "lefttwo", 90.0, 114.0, 12.0);
+    sized(&mut v, "rightone", 300.0, 100.0, 12.0);
+    sized(&mut v, "righttwo", 300.0, 114.0, 12.0);
+    assert_eq!(layout(v).plain_text(), "07 leftone\nlefttwo\nrightone\nrighttwo");
+    // Two columns of prose 20 pt apart, where a one-line paragraph that fills the left column shares its baseline
+    // with the first line of a paragraph in the right one: the paragraph is the next column, not the line's value.
+    let mut v = Vec::new();
+    for (k, y) in [100.0, 112.0, 124.0].iter().enumerate() {
+        sized(&mut v, &format!("leftparagraphlinenumber{k}xxxxxxxxxxxxxxx"), 72.0, *y, 10.0);
+    }
+    sized(&mut v, "leftlastonelinexxxxxxxxxxxxxxxxxxxxxxxx", 72.0, 160.0, 10.0);
+    for (k, y) in [100.0, 112.0, 124.0].iter().enumerate() {
+        sized(&mut v, &format!("rightparagraphline{k}"), 326.0, *y, 10.0);
+    }
+    sized(&mut v, "rightsecondpara", 326.0, 160.0, 10.0);
+    sized(&mut v, "rightsecondparaline2", 326.0, 172.0, 10.0);
+    let t = layout(v).plain_text();
+    assert!(t.lines().any(|l| l == "leftlastonelinexxxxxxxxxxxxxxxxxxxxxxxx"), "{t}");
+    assert!(t.lines().any(|l| l == "rightsecondpara"), "{t}");
+    // Staggered columns (review on #4468): the left column's short last line shares its baseline with
+    // the right column's first line. That last line is no label, so the columns keep their lines.
+    let mut v = Vec::new();
+    sized(&mut v, "leftcol1", 10.0, 100.0, 10.0);
+    sized(&mut v, "leftcol2", 10.0, 112.0, 10.0);
+    sized(&mut v, "end", 10.0, 124.0, 10.0);
+    sized(&mut v, "rightone", 82.0, 124.0, 10.0);
+    sized(&mut v, "righttwo", 82.0, 136.0, 10.0);
+    assert_eq!(layout(v).plain_text(), "leftcol1\nleftcol2\nend\nrightone\nrighttwo");
+    // Half a height lower is another line.
+    let mut v = Vec::new();
+    sized(&mut v, "first", 90.0, 100.0, 14.0);
+    sized(&mut v, "lower", 160.0, 107.0, 14.0);
+    assert_eq!(layout(v).plain_text(), "first\nlower");
+    // Right-to-left runs on one baseline keep their lines: their blocks read left first.
+    let mut v = Vec::new();
+    sized(&mut v, "שלום", 90.0, 100.0, 14.0);
+    sized(&mut v, "עולם", 200.0, 100.0, 14.0);
+    assert_eq!(layout(v).plain_text().lines().count(), 2);
+}
+
+/// A page of fourteen labelled rows, each a case of text copy: a `/fi` glyph by name, a ToUnicode map, an
+/// `/ActualText` span, word gaps by `TJ` and `Td`, a hyphen at a line end, two columns, words drawn out of order,
+/// fake bold, invisible text, letter spacing and a line turned upwards.
+fn copy_test_page() -> Pdf {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let rows: [(&str, &str); 14] = [
+        ("01", "BT /F2 14 Tf 90 {Y} Td (of\\200ce) Tj ET"),
+        ("02", "BT /F3 14 Tf 90 {Y} Td (XEY) Tj ET"),
+        ("03", "/Span << /ActualText (replaced) >> BDC BT /F1 14 Tf 90 {Y} Td (shown) Tj ET EMC"),
+        ("04", "BT /F1 14 Tf 90 {Y} Td [(Hello) -400 (world)] TJ ET"),
+        ("05", "BT /F1 14 Tf 90 {Y} Td [(W) 80 (ave)] TJ ET"),
+        ("06", "BT /F1 14 Tf 90 {Y} Td (exam-) Tj 0 -16 Td (ple) Tj ET"),
+        ("07", "BT /F1 12 Tf 90 {Y} Td (left one) Tj 0 -14 Td (left two) Tj ET BT /F1 12 Tf 300 {Y} Td (right one) Tj 0 -14 Td (right two) Tj ET"),
+        ("08", "BT /F1 14 Tf 160 {Y} Td (second) Tj ET BT /F1 14 Tf 90 {Y} Td (first) Tj ET"),
+        ("09", "BT /F1 14 Tf 90 {Y} Td (caf\\351 na\\357ve) Tj ET"),
+        ("10", "BT /F1 14 Tf 90 {Y} Td (Bold) Tj ET BT /F1 14 Tf 90.4 {Y} Td (Bold) Tj ET"),
+        ("11", "BT /F1 14 Tf 3 Tr 90 {Y} Td (hidden) Tj ET BT /F1 9 Tf 0.5 g 160 {Y} Td (<- invisible word here) Tj ET"),
+        ("12", "BT /F1 14 Tf 8 Tc 90 {Y} Td (SPACED) Tj ET"),
+        ("13", "BT /F1 14 Tf 0 1 -1 0 110 {Y} Tm (up) Tj ET"),
+        ("14", "BT /F1 14 Tf 90 {Y} Td (split) Tj 40 0 Td (words) Tj ET"),
+    ];
+    let mut content = String::from("BT /F1 9 Tf 40 770 Td (Text copy and search test) Tj ET\n");
+    let mut y = 740;
+    for (tag, body) in rows {
+        content += &format!("BT /F1 9 Tf 0.4 g 40 {y} Td ({tag}) Tj ET 0 g\nq {} Q\n", body.replace("{Y}", &y.to_string()));
+        y -= 38
+            + match tag {
+                "06" | "13" => 10,
+                "07" => 6,
+                _ => 0,
+            };
+    }
+    let mut doc = Document::with_version("1.7");
+    let helvetica = || dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" };
+    let f1 = doc.add_object(helvetica());
+    let differences = dictionary! { "Type" => "Encoding", "BaseEncoding" => "WinAnsiEncoding", "Differences" => vec![Object::Integer(128), Object::Name(b"fi".to_vec())] };
+    let f2 = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => differences });
+    let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /Test-UCS def /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange 3 beginbfchar <58> <004B> <45> <0045> <59> <0059> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end";
+    let to_unicode = doc.add_object(Stream::new(dictionary! {}, cmap.as_bytes().to_vec()));
+    let mut f3 = helvetica();
+    f3.set("ToUnicode", to_unicode);
+    let f3 = doc.add_object(f3);
+    let contents = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let pages = doc.new_object_id();
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => f1, "F2" => f2, "F3" => f3 } }, "Contents" => contents
+    });
+    doc.objects.insert(pages, dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1 }.into());
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    Pdf::new(std::sync::Arc::new(bytes)).unwrap()
+}
+
+/// Copy of the whole page: one line per baseline in left-to-right order whatever the drawing order, the `/fi`
+/// glyph as its letters, and the line turned upwards in its row, not after the page. `/ActualText` replaces what
+/// is drawn (ISO 32000-2 §14.9.4), a hard hyphen at a line end stays (§14.8.2.3: an incidental one is U+00AD),
+/// fake bold reads once, and letter spacing that is the same between every letter is tracking, not word gaps.
+#[test]
+fn a_copied_page_reads_one_line_per_baseline_in_reading_order() {
+    let text = extract_page(&copy_test_page(), 0, &InterpreterSettings::default()).unwrap();
+    assert_eq!(
+        text.plain_text(),
+        "Text copy and search test\n01 office\n02 KEY\n03 replaced\n04 Hello world\n05 Wave\n06 exam-\nple\n07 left one\nleft two\n\
+         right one\nright two\n08 first second\n09 café naïve\n10 Bold\n11 hidden <- invisible word here\n12 SPACED\n13\nup\n14 split words"
+    );
+    assert_eq!(text.find("first second").len(), 1);
+    assert_eq!(text.find("office").len(), 1);
+}
+
+/// A turned line inside the page's text reads where it stands; one in the margin, beside every line (a stamp
+/// set up the edge of the page), still reads after the text instead of splitting a paragraph.
+#[test]
+fn a_turned_line_reads_in_place_inside_the_text_and_after_it_in_the_margin() {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let page = |before: &str, after: &str| {
+        let mut doc = Document::with_version("1.7");
+        let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+        let mut content = before.to_owned();
+        for (k, word) in ["Alpha", "Beta", "Gamma", "Delta"].iter().enumerate() {
+            content += &format!("BT /F1 12 Tf 72 {} Td ({word}) Tj ET\n", 700 - 30 * k);
+        }
+        content += after;
+        let contents = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } }, "Contents" => contents
+        });
+        doc.objects.insert(pages, dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1 }.into());
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let pdf = Pdf::new(std::sync::Arc::new(bytes)).unwrap();
+        extract_page(&pdf, 0, &InterpreterSettings::default()).unwrap().plain_text()
+    };
+    // "up", set upwards from the baseline of "Beta" beside it, and "dn", set downwards in the space under it.
+    let up = "BT /F1 12 Tf 0 1 -1 0 110 670 Tm (up) Tj ET\n";
+    let down = "BT /F1 8 Tf 0 -1 1 0 100 662 Tm (dn) Tj ET\n";
+    assert_eq!(page("", up), "Alpha\nBeta\nup\nGamma\nDelta");
+    assert_eq!(page(up, ""), "Alpha\nBeta\nup\nGamma\nDelta", "drawn before the text");
+    assert_eq!(page("", down), "Alpha\nBeta\ndn\nGamma\nDelta");
+    // Upside-down text inside the text's area, under "Beta", is not turned a quarter and keeps its own flow.
+    let upside_down = "BT /F1 12 Tf -1 0 0 -1 110 660 Tm (ud) Tj ET\n";
+    assert_eq!(page("", upside_down), "Alpha\nBeta\nGamma\nDelta\nud");
+    // A stamp up the left margin, beside "Beta" and "Gamma": laid out with the text, it would read after "Alpha".
+    let stamp = "BT /F1 10 Tf 0 1 -1 0 30 640 Tm (arXiv stamp) Tj ET\n";
+    assert_eq!(page("", stamp), "Alpha\nBeta\nGamma\nDelta\narXiv stamp");
+}
+
+#[test]
+fn ligature_characters_read_as_their_letters() {
+    assert_eq!(ligature_letters("o\u{FB01}ce".into()), "ofice");
+    assert_eq!(ligature_letters("\u{FB00}\u{FB02}\u{FB03}\u{FB04}\u{FB05}\u{FB06}".into()), "ffflffifflstst");
+    // Only those seven: other compatibility characters stay as they are.
+    assert_eq!(ligature_letters("\u{FB13}\u{FF21}\u{2460}é".into()), "\u{FB13}\u{FF21}\u{2460}é");
+    assert_eq!(ligature_letters(String::new()), "");
+}
+
 /// Lays out one-word lines, each `(text, x, y)`, 10 pt high: 14 pt apart is a line in a paragraph, 24 pt a
 /// paragraph gap.
 fn lines(at: &[(&str, f32, f32)]) -> String {
@@ -1451,7 +1711,32 @@ fn a_full_width_line_ends_the_columns_above_it() {
 fn table_rows_apart_still_read_across() {
     // Rows a paragraph gap apart whose cells start level read row by row, as before #3658.
     let rows = [("Name", 10.0, 10.0), ("Qty", 100.0, 10.0), ("Apple", 10.0, 34.0), ("12", 100.0, 34.0), ("Pear", 10.0, 58.0), ("7", 100.0, 58.0)];
-    assert_eq!(lines(&rows), "Name\nQty\nApple\n12\nPear\n7");
+    // The cells of a row share its baseline, so they share a line too.
+    assert_eq!(lines(&rows), "Name Qty\nApple 12\nPear 7");
+    // Column select still separates them with a tab.
+    let mut v = Vec::new();
+    for &(s, x, y) in &rows {
+        word(&mut v, s, x, y, 6.0);
+    }
+    let t = layout(v);
+    assert_eq!(t.column_text(&t.glyphs_in([0.0, 0.0, 300.0, 300.0])), "Name\tQty\nApple\t12\nPear\t7");
+}
+
+/// Two cells two heights apart (closer than [`CELL_GAP`]) copy the same whichever is drawn first:
+/// drawn left to right they were always one run, and the right cell drawn first now joins it too.
+#[test]
+fn close_cells_copy_the_same_in_either_drawing_order() {
+    let copy = |cells: &[(&str, f32)]| {
+        let mut v = Vec::new();
+        for &(s, x) in cells {
+            word(&mut v, s, x, 10.0, 6.0);
+        }
+        let t = layout(v);
+        (t.plain_text(), t.column_text(&t.glyphs_in([0.0, 0.0, 300.0, 300.0])))
+    };
+    let in_order = copy(&[("Name", 10.0), ("Qty", 54.0)]);
+    assert_eq!(copy(&[("Qty", 54.0), ("Name", 10.0)]), in_order);
+    assert_eq!(in_order.0, "Name Qty");
 }
 
 #[test]
@@ -1470,7 +1755,7 @@ fn form_rows_in_mixed_sizes_still_read_across() {
         sized(&mut v, label, 10.0, base, 8.0);
         sized(&mut v, value, 100.0, base, 12.0);
     }
-    assert_eq!(layout(v).plain_text(), "Name\nAlice\nStreet\nMain\nCity\nOslo");
+    assert_eq!(layout(v).plain_text(), "Name Alice\nStreet Main\nCity Oslo");
     // Values drawn 6 pt below their labels, rows a paragraph gap apart.
     let offset =
         [("Name", 10.0, 10.0), ("Val1", 100.0, 16.0), ("Addr", 10.0, 40.0), ("Val2", 100.0, 46.0), ("City", 10.0, 70.0), ("Val3", 100.0, 76.0)];
@@ -1479,7 +1764,8 @@ fn form_rows_in_mixed_sizes_still_read_across() {
 
 #[test]
 fn a_column_does_not_jump_to_a_distant_footer_footnote_or_caption() {
-    // A page number far below the left column reads after the right column.
+    // A page number far below the left column reads after the right column. L3 and R3, one-line paragraphs
+    // on one baseline a column apart, keep their own lines.
     let footer = [
         ("L1", 10.0, 10.0),
         ("L2", 10.0, 24.0),
@@ -1941,6 +2227,7 @@ fn words_and_lines_around_a_glyph() {
         })),
         line_of: vec![0, 0, 0, 0, 0, 1, 1, 1],
         space_before: vec![false, false, false, false, false, false, true, false],
+        truncated: false,
     };
     assert_eq!(t.word_at(1), Some((0, 1)));
     assert_eq!(t.word_at(3), Some((3, 4)));
@@ -2400,6 +2687,414 @@ fn a_column_selection_across_columns_reads_row_by_row() {
     assert_eq!(t.glyph_rects(&part), vec![[10.0, 24.0, 34.0, 34.0]]);
 }
 
+/// A drag along one row of a table that reads column by column selects that row, not the
+/// rest of the first column and the top of the second.
+#[test]
+fn a_drag_along_one_table_row_selects_that_row() {
+    let t = table();
+    let (apple, two) = (4, 17);
+    assert_eq!(t.text_of(apple..two + 1), "Apple\nPear\nQty\n12", "reading order detours through the columns");
+    for (anchor, head) in [(apple, two), (two, apple)] {
+        let row = t.visual_between(anchor, head, None).expect("one row");
+        assert_eq!(t.column_text(&row), "Apple\t12");
+        assert_eq!(t.glyph_rects(&row).len(), 2, "one highlight per cell");
+    }
+    // Part of a row: from inside "Apple" to the "1" of "12".
+    let part = t.visual_between(6, 16, None).expect("one row");
+    assert_eq!(t.column_text(&part), "ple\t1");
+}
+
+/// A drag over several rows of that table selects by rows too: the rest of the top row from
+/// where it started, then the bottom row up to where it ends.
+#[test]
+fn a_drag_over_table_rows_selects_those_rows() {
+    let t = table();
+    let (name, two) = (0, 17);
+    assert_eq!(t.text_of(name..two + 1), "Name\nApple\nPear\nQty\n12", "reading order takes \"Pear\" from the row below");
+    for (anchor, head) in [(name, two), (two, name)] {
+        let rows = t.visual_between(anchor, head, None).expect("rows");
+        assert_eq!(t.column_text(&rows), "Name\tQty\nApple\t12");
+    }
+    // From inside "Name" ("me") to the "1" of "12": the start of the top row and the end of
+    // the bottom one are left out.
+    let rows = t.visual_between(2, 16, None).expect("rows");
+    assert_eq!(t.column_text(&rows), "me\tQty\nApple\t1");
+    // Over three rows, ending in the other column: the middle row comes whole, though reading
+    // order (down the first column, then the second) would cover the same glyphs.
+    let rows = t.visual_between(1, 18, None).expect("rows");
+    assert_eq!(t.column_text(&rows), "ame\tQty\nApple\t12\nPear\t7");
+    // Down the second column only, reading order stays.
+    assert_eq!(t.visual_between(13, 18, None), None, "from \"Qty\" down to \"7\"");
+}
+
+/// A drag down the first column whose pointer ends out to the right, past the text of its
+/// last row, crosses the columns: the rows. With the pointer over the column, reading order.
+#[test]
+fn a_pointer_ending_beside_the_column_takes_the_rows() {
+    let t = table();
+    let pear = 9;
+    assert_eq!(t.visual_between(0, pear, Some(20.0)), None, "over the first column");
+    let rows = t.visual_between(0, pear, Some(150.0)).expect("rows");
+    assert_eq!(t.column_text(&rows), "Name\tQty\nApple\t12\nP");
+    // Running text: the rows are reading order's own glyphs, so reading order stays.
+    let mut v = Vec::new();
+    word(&mut v, "Heading", 10.0, 10.0, 6.0);
+    word(&mut v, "A longer line of text", 10.0, 22.0, 6.0);
+    let t = layout(v);
+    assert_eq!(t.visual_between(0, 20, Some(200.0)), None);
+}
+
+/// Side-by-side columns (a bilingual contract): a drag in the right column that ends on a list
+/// marker hanging left of its text, past a gap like a gutter, still takes nothing from the left
+/// column, where it never went.
+#[test]
+fn a_drag_in_the_right_column_takes_nothing_from_the_left() {
+    let mut v = Vec::new();
+    for (row, (left, right)) in [("Uno dos", "One two"), ("Tres cuatro", "Three four"), ("Cinco seis", "Five six")].into_iter().enumerate() {
+        let y = 10.0 + row as f32 * 12.0;
+        word(&mut v, left, 10.0, y, 6.0);
+        word(&mut v, right, 230.0, y, 6.0);
+    }
+    word(&mut v, "II.", 200.0, 46.0, 6.0);
+    word(&mut v, "Seven", 230.0, 46.0, 6.0);
+    let t = layout(v);
+    let one = (0..t.glyphs.len()).find(|&i| t.glyphs[i].rect[0] == 230.0 && t.glyphs[i].rect[1] == 10.0).expect("\"One\"");
+    let marker = (0..t.glyphs.len()).find(|&i| t.glyphs[i].rect[0] == 200.0).expect("\"II.\"");
+    let selected = t.visual_between(one, marker, Some(203.0)).unwrap_or_else(|| (one.min(marker)..=one.max(marker)).collect());
+    assert!(selected.iter().all(|&i| t.glyphs[i].rect[0] >= 200.0), "{:?}", t.column_text(&selected));
+}
+
+/// A justified line leaves a gap between two words wider than a column gutter, which no other
+/// row of a short drag may cross; but it parts only that line, where a gutter parts the rows.
+#[test]
+fn a_justified_gap_is_not_a_gutter() {
+    let mut v = Vec::new();
+    for row in 0..8 {
+        word(&mut v, "Some words of a line", 10.0, 10.0 + row as f32 * 12.0, 6.0);
+    }
+    // Row 8: "Wide" then, 60 units on, "gap".
+    word(&mut v, "Wide", 10.0, 106.0, 6.0);
+    word(&mut v, "gap", 94.0, 106.0, 6.0);
+    let t = layout(v);
+    assert!(!t.gutter_between(20.0, 100.0, 106.0 - 40.0, 116.0 + 40.0, 10.0), "the rows above cross it");
+    assert!(!t.gutter_between(20.0, 100.0, 106.0, 116.0, 10.0), "on its own row it parts one line only");
+    assert!(!t.gutter_between(20.0, 200.0, 0.0, 200.0, 10.0), "past the text's right edge nothing is parted");
+    // A table's columns part every row.
+    assert!(table().gutter_between(20.0, 100.0, 0.0, 60.0, 10.0));
+}
+
+/// A heading across the page just above a table crosses the table's gutter, but a drag over
+/// the table from its first cell to its last still takes the rows.
+#[test]
+fn a_heading_above_a_table_does_not_hide_its_gutter() {
+    let mut v = Vec::new();
+    word(&mut v, "A heading wider than the whole table", 10.0, -6.0, 6.0);
+    for (row, (name, qty)) in [("Name", "Qty"), ("Apple", "12"), ("Pear", "7")].into_iter().enumerate() {
+        let y = 10.0 + row as f32 * 14.0;
+        word(&mut v, name, 10.0, y, 6.0);
+        word(&mut v, qty, 100.0, y, 6.0);
+    }
+    let t = layout(v);
+    let first = (0..t.glyphs.len()).find(|&i| t.glyphs[i].text == "N").expect("\"Name\"");
+    let last = (0..t.glyphs.len()).find(|&i| t.glyphs[i].text == "7").expect("\"7\"");
+    let x = (t.glyphs[last].rect[0] + t.glyphs[last].rect[2]) / 2.0;
+    let rows = t.visual_between(first, last, Some(x)).expect("rows");
+    assert_eq!(t.column_text(&rows), "Name\tQty\nApple\t12\nPear\t7");
+}
+
+/// Two columns of running text: one paragraph fills the left column and runs on at the top of
+/// the right. A drag from its start to its end, or along the first row from one column into
+/// the other, keeps reading order (the left column, then the right) instead of interleaving
+/// the columns by rows.
+#[test]
+fn a_drag_across_columns_of_running_text_keeps_reading_order() {
+    let mut v = Vec::new();
+    let left =
+        ["One paragraph starts at the top", "of the left column and runs down", "for a few ordinary lines of text", "until the column ends and then"];
+    let right = ["it carries on at the top of the", "right column where the reader", "expects it to continue."];
+    for (row, s) in left.into_iter().enumerate() {
+        word(&mut v, s, 10.0, 10.0 + row as f32 * 14.0, 6.0);
+    }
+    for (row, s) in right.into_iter().enumerate() {
+        word(&mut v, s, 240.0, 10.0 + row as f32 * 14.0, 6.0);
+    }
+    let t = layout(v);
+    let last = t.glyphs.len() - 1;
+    let at = |i: usize| Some((t.glyphs[i].rect[0] + t.glyphs[i].rect[2]) / 2.0);
+    assert_eq!(t.visual_between(0, last, at(last)), None, "to the end of the paragraph");
+    let right_start = (0..t.glyphs.len()).find(|&i| t.glyphs[i].rect[0] == 240.0 && t.glyphs[i].rect[1] == 10.0).expect("\"it\"");
+    assert_eq!(t.visual_between(0, right_start + 1, at(right_start + 1)), None, "along the first row");
+}
+
+/// A column of running text beside a short sidebar (not a table: most of its rows have nothing
+/// beside them): a drag from the bottom of the text up to the top of the sidebar keeps reading
+/// order, the text to its end and then the sidebar's first line, not every row between.
+#[test]
+fn a_sidebar_beside_running_text_is_not_a_table() {
+    let mut v = Vec::new();
+    for row in 0..10 {
+        word(&mut v, "Some running text of a longer line", 10.0, 10.0 + row as f32 * 12.0, 6.0);
+    }
+    for (row, s) in ["Dates", "3 May: fair", "4 May: open day"].into_iter().enumerate() {
+        word(&mut v, s, 260.0, 10.0 + row as f32 * 20.0, 6.0);
+    }
+    let t = layout(v);
+    let last_line_start =
+        (0..t.glyphs.len()).find(|&i| t.glyphs[i].rect[0] == 10.0 && t.glyphs[i].rect[1] == 10.0 + 9.0 * 12.0).expect("last line start");
+    let dates = (0..t.glyphs.len()).find(|&i| t.glyphs[i].rect[0] == 260.0 && t.glyphs[i].rect[1] == 10.0).expect("\"Dates\"");
+    let x = Some((t.glyphs[dates].rect[0] + t.glyphs[dates].rect[2]) / 2.0);
+    assert_eq!(t.visual_between(last_line_start, dates + 3, x), None, "from the last prose line up to the sidebar");
+    assert_eq!(t.visual_between(dates + 3, last_line_start, x), None, "and back");
+}
+
+/// Short terms beside their definitions (a description list) are not running text: a drag
+/// across them takes the rows.
+#[test]
+fn terms_beside_definitions_still_take_the_rows() {
+    let mut v = Vec::new();
+    for (row, (term, def)) in
+        [("PDF/UA", "PDF for accessibility"), ("PDF/A", "PDF for long-term preservation"), ("PDF/E", "PDF for engineering workflows")]
+            .into_iter()
+            .enumerate()
+    {
+        let y = 10.0 + row as f32 * 14.0;
+        word(&mut v, term, 10.0, y, 6.0);
+        word(&mut v, def, 100.0, y, 6.0);
+    }
+    let t = layout(v);
+    let first = 0;
+    let eng = t.find("engineering").into_iter().next().expect("\"engineering\"").start;
+    let x = Some((t.glyphs[eng].rect[0] + t.glyphs[eng].rect[2]) / 2.0);
+    let rows = t.visual_between(first, eng, x).expect("rows");
+    assert_eq!(t.column_text(&rows), "PDF/UA\tPDF for accessibility\nPDF/A\tPDF for long-term preservation\nPDF/E\tPDF for e");
+}
+
+/// Reading order stays the answer on one line, down one column, and where it doesn't leave
+/// the rows the drag covers.
+#[test]
+fn a_drag_that_reading_order_already_covers_keeps_it() {
+    let t = table();
+    assert_eq!(t.visual_between(4, 8, None), None, "within \"Apple\"");
+    assert_eq!(t.visual_between(0, 10, None), None, "down the first column, from \"Name\" into \"Pear\"");
+    assert_eq!(t.visual_between(4, usize::MAX, None), None, "past the text");
+    // One row of two cells reads as one line, so reading order stays on the row.
+    let mut v = Vec::new();
+    word(&mut v, "Left", 10.0, 10.0, 6.0);
+    word(&mut v, "Right", 100.0, 10.0, 6.0);
+    let t = layout(v);
+    assert_eq!(t.plain_text(), "Left Right");
+    assert_eq!(t.visual_between(0, 8, None), None);
+}
+
+/// A report generator pads each cell of a row with spaces. A cell whose padding stops short of
+/// the next cell (here 62 units, its last letter further from the next cell than a line reaches)
+/// still reads as one row with it, instead of the next cell coming after the whole table.
+#[test]
+fn a_cell_padded_with_spaces_joins_the_next_cell_of_its_row() {
+    let line_of_cells = |cell: &str, next_x: f32| {
+        let mut v = Vec::new();
+        word(&mut v, cell, 10.0, 10.0, 6.0);
+        word(&mut v, "9.00", next_x, 10.0, 6.0);
+        let t = layout(v);
+        let last = t.glyphs.len() - 1;
+        t.line_of[0] == t.line_of[last]
+    };
+    assert!(line_of_cells("Item    ", 120.0), "padded to x 58, the amount 62 further on");
+    assert!(!line_of_cells("Item", 120.0), "unpadded, the gap is a column gap");
+    assert!(!line_of_cells("Item    ", 160.0), "padded, but the next cell is too far");
+}
+
+/// Past the end of a short row, the pointer stays on that row: a longer row just below,
+/// nearer by the old distance, used to take the drag's end into it.
+#[test]
+fn a_point_level_with_a_row_takes_that_rows_nearest_glyph() {
+    let mut v = Vec::new();
+    word(&mut v, "Short", 10.0, 10.0, 6.0);
+    word(&mut v, "A much longer row", 10.0, 22.0, 6.0);
+    let t = layout(v);
+    // Level with "Short" (y 10..20, ending at x 40), 60 past it, above the long row.
+    assert_eq!(t.nearest(100.0, 15.0), Some(4), "the \"t\" of \"Short\"");
+    // In the gap between the rows the nearer glyph still wins.
+    let below = t.nearest(100.0, 21.5).and_then(|i| t.line_of.get(i).copied());
+    assert_eq!(below, Some(1), "just above the long row, nearer to it than to the short one");
+    assert_eq!(PageText::default().nearest(0.0, 0.0), None);
+    assert!(t.nearest(f32::NAN, 15.0).is_some(), "a NaN point still answers, never panics");
+}
+
+/// Two columns whose baselines don't line up: a point in the leading between two right-hand
+/// lines, level with a left-hand line far away, takes the right-hand line next to it.
+#[test]
+fn a_point_between_lines_is_not_taken_by_a_far_line_level_with_it() {
+    let mut v = Vec::new();
+    for row in 0..3 {
+        word(&mut v, "Left text", 10.0, 10.0 + row as f32 * 12.0, 6.0);
+    }
+    for row in 0..2 {
+        word(&mut v, "Right text", 200.0, 16.0 + row as f32 * 12.0, 6.0);
+    }
+    let t = layout(v);
+    // y 27: between the right lines (16..26 and 28..38), within the left line at 22..32.
+    let i = t.nearest(205.0, 27.0).expect("a glyph");
+    assert!(t.glyphs[i].rect[0] >= 200.0, "took {:?} at {:?}", t.glyphs[i].text, t.glyphs[i].rect);
+}
+
+/// The mirror image: a point in the gutter just right of the left column, between two of its
+/// lines and level with a right-hand line, takes the left-hand line beside it.
+#[test]
+fn a_point_in_the_gutter_is_not_taken_by_the_far_column_level_with_it() {
+    let mut v = Vec::new();
+    for row in 0..3 {
+        word(&mut v, "Left text", 10.0, 10.0 + row as f32 * 12.0, 6.0);
+    }
+    for row in 0..2 {
+        word(&mut v, "Right text", 200.0, 16.0 + row as f32 * 12.0, 6.0);
+    }
+    let t = layout(v);
+    // y 21: between the left lines (10..20 and 22..32), within the right line at 16..26.
+    let i = t.nearest(70.0, 21.0).expect("a glyph");
+    assert!(t.glyphs[i].rect[2] <= 64.0, "took {:?} at {:?}", t.glyphs[i].text, t.glyphs[i].rect);
+}
+
+/// The same, with the left line level with the point the longest of its column (ragged right):
+/// the column's shorter lines still mark the gutter.
+#[test]
+fn a_long_level_line_does_not_hide_the_gutter_from_its_column() {
+    let mut v = Vec::new();
+    for (row, s) in ["Left text", "Left text longer", "Left text"].into_iter().enumerate() {
+        word(&mut v, s, 10.0, 10.0 + row as f32 * 12.0, 6.0);
+    }
+    for row in 0..2 {
+        word(&mut v, "Right text", 200.0, 16.0 + row as f32 * 12.0, 6.0);
+    }
+    let t = layout(v);
+    let i = t.nearest(205.0, 27.0).expect("a glyph");
+    assert!(t.glyphs[i].rect[0] >= 200.0, "took {:?} at {:?}", t.glyphs[i].text, t.glyphs[i].rect);
+}
+
+/// An invoice's seal beside its QR code, the code drawn with a barcode font: eight flush rows of
+/// twelve 4 × 6 pt glyphs, and five 8 pt lines of text 5 pt to their right, every other one on a
+/// code row's baseline.
+fn barcode_beside_text() -> PageText {
+    const SEAL: [&str; 5] = ["one two three", "four five six", "seven eight", "nine ten", "eleven twelve"];
+    let mut v = Vec::new();
+    for row in 0..8 {
+        let y = 100.0 + row as f32 * 6.0;
+        for k in 0..12 {
+            let c = char::from(b'A' + ((row * 5 + k) % 26) as u8);
+            let x = 10.0 + k as f32 * 4.0;
+            v.push(em_box(&c.to_string(), x, y, x + 4.0, y + 6.0));
+        }
+    }
+    for (line, text) in SEAL.into_iter().enumerate() {
+        let y = 100.0 + line as f32 * 9.0;
+        for (k, c) in text.chars().enumerate() {
+            let x = 63.0 + k as f32 * 4.8;
+            v.push(em_box(&c.to_string(), x, y, x + 4.8, y + 8.0));
+        }
+    }
+    layout(v)
+}
+
+/// The seal's lines read on together, not each joined to the code row beside it, and the code
+/// reads after all the text.
+#[test]
+fn a_barcode_drawn_with_a_font_reads_apart_from_the_text_beside_it() {
+    let t = barcode_beside_text();
+    let text = t.plain_text();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.get(..5), Some(&["one two three", "four five six", "seven eight", "nine ten", "eleven twelve"][..]), "{text}");
+    assert_eq!(lines.len(), 13, "{text}");
+    assert!(lines[5..].iter().all(|l| l.len() == 12 && l.chars().all(|c| c.is_ascii_uppercase())), "{text}");
+}
+
+/// A point in the leading right of the seal's text, level with a row of the code, takes the
+/// seal's line, and a drag down the seal selects none of the code.
+#[test]
+fn a_point_beside_a_barcode_takes_the_text_not_the_code_row() {
+    let t = barcode_beside_text();
+    let is_code = |i: usize| t.glyphs[i].rect[2] <= 58.0;
+    // Right of "four five six" (ends at 125.4), in the leading below it and level with code row 3.
+    let i = t.nearest(120.0, 117.5).expect("a glyph");
+    assert!(!is_code(i), "took the code's {:?} at {:?}", t.glyphs[i].text, t.glyphs[i].rect);
+    // Over the code, its row still wins.
+    let i = t.nearest(30.0, 117.5).expect("a glyph");
+    assert!(is_code(i));
+    // From "one" to the end of "nine ten", the pointer past it.
+    let (one, ten) = (t.nearest(65.0, 104.0).expect("one"), t.nearest(100.0, 131.0).expect("ten"));
+    let picked = t.visual_between(one, ten, Some(110.0)).unwrap_or_else(|| (one.min(ten)..=one.max(ten)).collect());
+    assert!(!picked.iter().any(|&i| is_code(i)), "{:?}", t.column_text(&picked));
+}
+
+/// A short word on the baseline of a barcode's first row, a label's width to its left, stays a
+/// line of its own: the code row does not go on the word's line, and the code keeps all its rows.
+#[test]
+fn a_word_on_a_barcode_rows_baseline_does_not_take_the_row() {
+    let mut v = Vec::new();
+    for (k, c) in "Seal".chars().enumerate() {
+        let x = 10.0 + k as f32 * 4.0;
+        v.push(em_box(&c.to_string(), x, 100.0, x + 4.0, 106.0));
+    }
+    for row in 0..4 {
+        let y = 100.0 + row as f32 * 6.0;
+        for k in 0..12 {
+            let c = char::from(b'A' + ((row * 5 + k) % 26) as u8);
+            let x = 50.0 + k as f32 * 4.0;
+            v.push(em_box(&c.to_string(), x, y, x + 4.0, y + 6.0));
+        }
+    }
+    assert_eq!(layout(v).plain_text(), "Seal\nABCDEFGHIJKL\nFGHIJKLMNOPQ\nKLMNOPQRSTUV\nPQRSTUVWXYZA");
+}
+
+/// A table beside a line of prose on one of its rows: the prose, left of everywhere the drag
+/// went, does not count as a row with one cell, and a drag down the table still takes its rows.
+#[test]
+fn prose_left_of_a_table_does_not_hide_its_rows() {
+    let mut v = Vec::new();
+    for (row, (name, qty)) in [("Name", "Qty"), ("Apple", "12"), ("Pear", "7")].into_iter().enumerate() {
+        let y = 10.0 + row as f32 * 14.0;
+        word(&mut v, name, 200.0, y, 6.0);
+        word(&mut v, qty, 290.0, y, 6.0);
+    }
+    word(&mut v, "Some unrelated prose", 10.0, 17.0, 6.0);
+    let t = layout(v);
+    let at = |c: &str, x: f32| t.glyphs.iter().position(|g| g.text == c && (g.rect[0] - x).abs() < 0.5).expect("a glyph");
+    let (name, two) = (at("N", 200.0), at("2", 296.0));
+    let picked = t.visual_between(name, two, Some(t.glyphs[two].rect[2] + 4.0)).expect("rows");
+    assert_eq!(t.column_text(&picked), "Name\tQty\nApple\t12");
+}
+
+/// A double-click drag between two words of one table row, or of two rows, takes both whole
+/// in either direction. A right-to-left word reads from its right end, so its first glyph in
+/// reading order is not its left end.
+#[test]
+fn row_ends_take_both_words_whole() {
+    let t = table();
+    let rows = |t: &PageText, from: usize, to: usize| {
+        let (unit, other) = (t.word_at(from).expect("a word"), t.word_at(to).expect("a word"));
+        let (anchor, head) = t.row_ends(unit, other);
+        t.visual_between(anchor, head, Some(t.glyphs[to].rect[2])).map(|p| t.column_text(&p))
+    };
+    // "Name" 0..=3, "Apple" 4..=8, "Qty" 13..=15.
+    for (from, to, copied) in [(1, 14, "Name\tQty"), (14, 1, "Name\tQty"), (14, 6, "Qty\nApple"), (6, 14, "Qty\nApple")] {
+        assert_eq!(rows(&t, from, to).as_deref(), Some(copied), "{from} to {to}");
+    }
+
+    // Two columns of Hebrew words, drawn visually (each word's letters left to right reversed).
+    let mut v = Vec::new();
+    for (row, (a, b)) in [("םש", "תומכ"), ("חופת", "רשע"), ("סגא", "עבש")].into_iter().enumerate() {
+        let y = 10.0 + row as f32 * 14.0;
+        word(&mut v, a, 10.0, y, 6.0);
+        word(&mut v, b, 100.0, y, 6.0);
+    }
+    let t = layout(v);
+    let at = |x: f32| t.glyphs.iter().position(|g| (g.rect[0] - x).abs() < 0.5 && (g.rect[1] - 10.0).abs() < 0.5).expect("a glyph");
+    let (left, right) = (at(10.0), at(100.0));
+    for (from, to) in [(left, right), (right, left)] {
+        let picked = rows(&t, from, to).expect("rows");
+        assert!(picked.contains("שם") && picked.contains("כמות"), "{picked:?}");
+    }
+}
+
 /// A rectangle that misses every glyph, or is not a number, selects nothing.
 #[test]
 fn an_empty_or_degenerate_column_selection_is_empty() {
@@ -2440,9 +3135,14 @@ fn vertical_lines_keep_reading_order() {
         glyphs: vec![cell("日", 40.0, 10.0), cell("本", 40.0, 20.0), cell("語", 20.0, 10.0), cell("文", 20.0, 20.0)],
         line_of: vec![0, 0, 1, 1],
         space_before: vec![false; 4],
+        truncated: false,
     };
     let all = t.glyphs_in([0.0, 0.0, 60.0, 40.0]);
     assert_eq!(t.column_text(&all), "日本\n語文");
+    // A drag from one vertical column into the next at the same height is not along a row:
+    // reading order stays (本 then 語文, down each column).
+    assert_eq!(t.visual_between(1, 3, Some(25.0)), None, "from 本 across to 文");
+    assert_eq!(t.visual_between(0, 2, Some(25.0)), None, "from 日 across to 語");
 }
 
 /// An embedded TrueType font with no `/Encoding`, flagged `flags`, its `/ToUnicode` (if
@@ -2604,7 +3304,7 @@ fn paragraph_selection_includes_lines_with_footnote_references() {
 
     // Pin that internal band too: replacing the first extend_box condition with `false`
     // must fail here even when plain text and highlight rectangles remain unchanged.
-    let mut segment = Seg::new(Run { start: 0, end: 1 }, marker, marker[3] - marker[1]);
+    let mut segment = Seg::new(Run { start: 0, end: 1 }, marker, marker[3] - marker[1], marker[2]);
     segment.extend_box(&body, body[3] - body[1]);
     for (actual, expected) in segment.bbox.into_iter().zip([marker[0], body[1], body[2], body[3]]) {
         close(actual, expected);
@@ -3134,6 +3834,7 @@ fn the_glyph_at_a_point_is_the_first_whose_box_holds_it() {
         glyphs: vec![em_box("a", 0.0, 0.0, 10.0, 10.0), em_box("b", 8.0, 0.0, 20.0, 10.0)],
         line_of: vec![0, 0],
         space_before: vec![false, false],
+        truncated: false,
     };
     assert_eq!(text.glyph_at(5.0, 5.0), Some(0));
     assert_eq!(text.glyph_at(9.0, 5.0), Some(0), "the first of overlapping boxes");

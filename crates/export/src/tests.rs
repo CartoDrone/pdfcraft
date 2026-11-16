@@ -32,8 +32,10 @@ fn many_distinct_sizes_are_counted_in_constant_steps_each() {
     assert!(steps <= 2 * 3000, "{steps} steps");
 }
 
+/// The step counter measures page-item and body-size lookups in the mapping; the last colour's
+/// slot checks the output. craft-rtf separately tests colour-table lookup complexity.
 #[test]
-fn many_distinct_colours_take_constant_steps_each() {
+fn many_distinct_colours_are_exported_with_bounded_page_mapping() {
     let pages = [varied_page(3000)];
     let mut out = String::new();
     let steps = lookup_steps(|| out = rtf(&pages));
@@ -323,7 +325,7 @@ fn word_opens_text_with_control_characters_and_long_pages() {
     assert!(!xml.chars().any(|c| !allowed(c)));
     assert!(xml.contains("<w:pgSz w:w=\"12240\" w:h=\"31680\"/>"), "clamped to 22 in: {xml}");
     assert!(xml.contains("<w:sz w:val=\"24\"/>"), "a non-finite size falls back to 12 pt");
-    assert!(rtf(&[p]).contains("Total 4.50\tGBP"));
+    assert!(rtf(&[p]).contains("Total 4.50\\tab GBP"));
     // A narrow page keeps room for text: margins shrink.
     let narrow = Page { width: 100.0, height: 200.0, ..page() };
     let xml = part(&docx(&[narrow], "Narrow"), "word/document.xml");
@@ -359,6 +361,19 @@ fn text_colour_survives_every_format() {
     assert!(html(&[t], "Grid").contains("style=\"color:#FF0000\""));
 }
 
+/// A run read back from RTF: its text, bold, italic and size in half points.
+type RtfRun = (String, bool, bool, Option<u32>);
+
+/// The paragraphs RTF holds, read back, as their runs.
+fn rtf_paras(r: &str) -> Vec<Vec<RtfRun>> {
+    let doc = craft_rtf::read(r.as_bytes()).unwrap();
+    doc.blocks
+        .iter()
+        .filter_map(|b| if let craft_rtf::Block::Para(p) = b { Some(p) } else { None })
+        .map(|p| p.runs.iter().map(|r| (r.text.clone(), r.fmt.bold, r.fmt.italic, r.fmt.half_points)).collect())
+        .collect()
+}
+
 #[test]
 fn rtf_escapes_and_sizes() {
     let mut p = page();
@@ -374,8 +389,50 @@ fn rtf_escapes_and_sizes() {
     });
     let r = rtf(&[p]);
     assert!(r.starts_with("{\\rtf1") && r.ends_with('}'));
-    assert!(r.contains("\\fs48\\b Annual Report"));
-    assert!(r.contains("\\fs20\\i Caf\\u233? \\{x\\}"), "{r}");
+    assert!(r.contains("Caf\\u233? \\{x\\}"), "escaped: {r}");
+    let runs: Vec<_> = rtf_paras(&r).into_iter().flatten().collect();
+    assert!(runs.contains(&("Annual Report".into(), true, false, Some(48))), "{runs:?}");
+    assert!(runs.contains(&("Café {x}".into(), false, true, Some(20))), "{runs:?}");
+}
+
+/// A page break starts the next page's first paragraph, and stands in a paragraph of its own
+/// before a table, rather than in the table's first cell.
+#[test]
+fn rtf_page_breaks_stay_out_of_tables() {
+    let r = rtf(&[page(), table_page(), page()]);
+    let back = craft_rtf::read(r.as_bytes()).unwrap();
+    let first_cell = back.blocks.iter().find_map(|b| match b {
+        craft_rtf::Block::Table(t) => t.rows.first().and_then(|row| row.first()).map(|c| c.paras.iter().map(|p| p.text()).collect::<String>()),
+        craft_rtf::Block::Para(_) => None,
+    });
+    assert_eq!(first_cell.as_deref(), Some("Meter"), "{r}");
+    let texts: Vec<String> = back.blocks.iter().map(|b| if let craft_rtf::Block::Para(p) = b { p.text() } else { "<table>".into() }).collect();
+    let table = texts.iter().position(|t| t == "<table>");
+    assert_eq!(table.and_then(|i| i.checked_sub(1)).and_then(|i| texts.get(i)).map(String::as_str), Some("\u{000C}"), "{texts:?}");
+    assert_eq!(texts.iter().filter(|t| t.starts_with('\u{000C}')).count(), 2, "one break before each later page: {texts:?}");
+}
+
+/// Empty and image-only pages still occupy a page when pictures are omitted from RTF.
+#[test]
+fn rtf_preserves_breaks_for_pages_without_text() {
+    let mut blank = page();
+    blank.blocks.clear();
+    blank.images.clear();
+    blank.rules.clear();
+    let mut image_only = page();
+    image_only.blocks.clear();
+    for pages in [
+        vec![blank.clone(), blank.clone(), page()],
+        vec![page(), blank.clone(), blank.clone()],
+        vec![page(), blank.clone(), blank.clone(), table_page()],
+        vec![blank.clone(), blank.clone(), blank],
+        vec![page(), image_only.clone(), image_only.clone(), page()],
+        vec![page(), image_only],
+    ] {
+        let r = rtf(&pages);
+        let breaks = rtf_paras(&r).iter().flatten().map(|run| run.0.matches(craft_rtf::PAGE_BREAK).count()).sum::<usize>();
+        assert_eq!(breaks, pages.len() - 1, "{r}");
+    }
 }
 
 /// A 3-column table with a spanning header row and a hole in the last row.
@@ -444,9 +501,18 @@ fn grid_text_becomes_a_real_table_in_every_format() {
     let r = rtf(std::slice::from_ref(&p));
     assert!(r.contains("\\trowd"), "{r}");
     assert_eq!(r.matches("\\row").count(), 4);
-    // Boundaries precede the cells; "Totals" spans two columns, so it ends at the third edge.
-    assert!(r.contains("\\trowd\\trgaph108\\cellx4640\\cellx7840\\cellx9920{"), "{r}");
-    assert!(r.contains("\\trowd\\trgaph108\\cellx7840{\\intbl\\fs22 Totals}\\cell\\row"), "{r}");
+    // Each cell ends at its last column's right edge; "Totals" spans two columns, so it ends at
+    // the second of the three.
+    let back = craft_rtf::read(r.as_bytes()).unwrap();
+    let rows: Vec<Vec<(i32, String)>> = back
+        .blocks
+        .iter()
+        .filter_map(|b| if let craft_rtf::Block::Table(t) = b { Some(t) } else { None })
+        .flat_map(|t| &t.rows)
+        .map(|row| row.iter().map(|c| (c.right, c.paras.iter().map(|p| p.text()).collect())).collect())
+        .collect();
+    assert_eq!(rows.first().map(|r| r.iter().map(|c| c.0).collect::<Vec<_>>()), Some(vec![4640, 7840, 9920]), "{rows:?}");
+    assert!(rows.contains(&vec![(7840, "Totals".to_string())]), "{rows:?}");
 
     let pt = pptx(std::slice::from_ref(&p), "Bill");
     assert!(pt.starts_with(b"PK"));
@@ -746,7 +812,12 @@ fn an_italic_word_stays_in_its_sentence() {
     let h = html(std::slice::from_ref(&p), "Opinion");
     assert!(h.contains("<p>Before <em>Chevron </em>after.</p>"), "{h}");
     let r = rtf(std::slice::from_ref(&p));
-    assert!(r.contains("{\\pard\\fs24 Before {\\fs24\\b0\\i\\cf0 Chevron }{\\fs24\\b0\\i0\\cf0 after.}\\par}"), "{r}");
+    let size = Some(24);
+    assert_eq!(
+        rtf_paras(&r).first(),
+        Some(&vec![("Before ".into(), false, false, size), ("Chevron ".into(), false, true, size), ("after.".into(), false, false, size)]),
+        "{r}"
+    );
     // The longest line is the slide's title; the sentence is one paragraph of the body.
     let pxml = part(&pptx(std::slice::from_ref(&p), "Opinion"), "ppt/slides/slide1.xml");
     assert!(
@@ -922,6 +993,100 @@ fn markdown_escapes_markup_and_keeps_emphasis_and_tables() {
     assert!(rows.iter().all(|r| r.matches(" | ").count() == 2), "every row has the header's three cells: {md}");
 }
 
+/// #3657: two-column text finishes the left column before starting the right column across
+/// Word, HTML, RTF, Markdown and PowerPoint, and text turned 90° exports in reading order rather
+/// than last line first.
+#[test]
+fn two_column_and_turned_text_export_in_reading_order() {
+    let para = |t: &str, x: f64, y0: f64, y1: f64, size: f64| Block {
+        text: t.into(),
+        rect: [x, y0, x + 130.0, y1],
+        size,
+        bold: false,
+        italic: false,
+        color: [0.0; 3],
+        rotation: 0.0,
+        space_around: [false; 2],
+    };
+    let columns = Page {
+        width: 595.0,
+        height: 842.0,
+        blocks: vec![
+            para("Two columns", 50.0, 790.0, 808.0, 18.0),
+            para("A1 first paragraph A2 first paragraph A3 first paragraph", 50.0, 720.0, 762.0, 12.0),
+            para("B1 second paragraph B2 second paragraph", 50.0, 675.0, 702.0, 12.0),
+            para("B3 second paragraph B4 second paragraph", 320.0, 735.0, 762.0, 12.0),
+            para("C1 third paragraph C2 third paragraph", 320.0, 695.0, 722.0, 12.0),
+        ],
+        images: Vec::new(),
+        rules: Vec::new(),
+        background: None,
+    };
+    let expected_cols = ["Two columns", "A1 first paragraph", "B1 second paragraph", "B3 second paragraph", "C1 third paragraph"];
+    for (fmt, out) in [
+        ("html", html(std::slice::from_ref(&columns), "Columns")),
+        ("docx", part(&docx(std::slice::from_ref(&columns), "Columns"), "word/document.xml")),
+        ("rtf", rtf(std::slice::from_ref(&columns))),
+        ("md", markdown(std::slice::from_ref(&columns))),
+        ("pptx", part(&pptx(std::slice::from_ref(&columns), "Columns"), "ppt/slides/slide1.xml")),
+    ] {
+        let positions: Vec<usize> = expected_cols.iter().map(|s| out.find(s).unwrap_or_else(|| panic!("{s} missing in {fmt}: {out}"))).collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{fmt} out of order: {positions:?}\n{out}");
+    }
+
+    // Text turned 90 degrees clockwise (rotation = -90°): lines run top to bottom (y = 540
+    // down to 468) and follow each other right to left (x = 676, 654.4, 632.8, 611.2).
+    let turned_line = |t: &str, x: f64, size: f64| Block {
+        text: t.into(),
+        rect: [x - size, 468.0, x, 540.0],
+        size,
+        bold: false,
+        italic: false,
+        color: [0.0; 3],
+        rotation: -90.0,
+        space_around: [false; 2],
+    };
+    let rotated = Page {
+        width: 792.0,
+        height: 612.0,
+        blocks: vec![
+            turned_line("Line one", 676.0, 20.0),
+            turned_line("Line two", 654.4, 18.0),
+            turned_line("Line three", 632.8, 18.0),
+            turned_line("Line four", 611.2, 18.0),
+        ],
+        images: Vec::new(),
+        rules: Vec::new(),
+        background: None,
+    };
+    let expected_lines = ["Line one", "Line two", "Line three", "Line four"];
+    for (fmt, out) in [
+        ("html", html(std::slice::from_ref(&rotated), "Rotated")),
+        ("docx", part(&docx(std::slice::from_ref(&rotated), "Rotated"), "word/document.xml")),
+        ("rtf", rtf(std::slice::from_ref(&rotated))),
+        ("md", markdown(std::slice::from_ref(&rotated))),
+        ("pptx", part(&pptx(std::slice::from_ref(&rotated), "Rotated"), "ppt/slides/slide1.xml")),
+    ] {
+        let positions: Vec<usize> = expected_lines.iter().map(|s| out.find(s).unwrap_or_else(|| panic!("{s} missing in {fmt}: {out}"))).collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{fmt} out of order: {positions:?}\n{out}");
+    }
+
+    // The same lines, stored bottom-to-top. Rotated lines do not join one paragraph, and
+    // Word's positioned boxes must follow reading order rather than the file's block order.
+    let mut shuffled = rotated.clone();
+    shuffled.blocks.reverse();
+    for (fmt, out) in [
+        ("html", html(std::slice::from_ref(&shuffled), "Rotated")),
+        ("docx", part(&docx(std::slice::from_ref(&shuffled), "Rotated"), "word/document.xml")),
+        ("rtf", rtf(std::slice::from_ref(&shuffled))),
+        ("md", markdown(std::slice::from_ref(&shuffled))),
+        ("pptx", part(&pptx(std::slice::from_ref(&shuffled), "Rotated"), "ppt/slides/slide1.xml")),
+    ] {
+        let positions: Vec<usize> = expected_lines.iter().map(|s| out.find(s).unwrap_or_else(|| panic!("{s} missing in {fmt}: {out}"))).collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{fmt} shuffled out of order: {positions:?}\n{out}");
+    }
+}
+
 /// #5149: two columns of two rows are a table when ruled lines draw its grid, and the docx keeps
 /// its borders; the same text without rules (or with rules that only underline it) stays paragraphs.
 #[test]
@@ -1031,7 +1196,7 @@ named in the schedule, <em>Blue Finch Studio</em>, who agree as follows to rent 
         "{h}"
     );
     let r = rtf(std::slice::from_ref(&p));
-    assert_eq!(r.matches("{\\pard").count(), 2, "{r}");
+    assert_eq!(rtf_paras(&r).len(), 2, "{r}");
     let md = markdown(std::slice::from_ref(&p));
     assert_eq!(md.trim().split("\n\n").count(), 2, "{md}");
     assert!(md.contains("of 4 Quay Street, and the tenant named in the schedule, "), "{md}");

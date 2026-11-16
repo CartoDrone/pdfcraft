@@ -1,5 +1,6 @@
-use super::TextGlyph;
+use super::device::WORD_GAP;
 use super::layout::is_rtl;
+use super::{HashMap, TextGlyph};
 
 /// Glyphs `start..end` of the glyph list [`arrange`] lays out, drawn one after another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,11 +31,21 @@ pub(super) struct Seg {
     extra: Option<Box<SegExtra>>,
     pub(super) bbox: [f32; 4],
     pub(super) h: f32,
+    /// The right edge of its visible glyphs; the box may reach further with trailing spaces.
+    /// Negative infinity when every glyph is blank.
+    pub(super) ink: f32,
+    /// A row of a barcode drawn with a font (see [`mark_barcode_rows`]): it joins no other text.
+    pub(super) barcode: bool,
 }
 
 #[derive(Default)]
 struct SegExtra {
     more: Vec<Run>,
+}
+
+/// The right edge of `g`'s ink, for [`Seg::ink`]: negative infinity for a blank glyph.
+pub(super) fn ink_of(g: &TextGlyph) -> f32 {
+    if g.text.trim().is_empty() { f32::NEG_INFINITY } else { g.rect[2] }
 }
 
 /// Whether `(script_bbox, script_h)` is a superscript or subscript on `(host_bbox, host_h)`.
@@ -64,8 +75,16 @@ pub(super) fn is_script_on(host_bbox: &[f32; 4], host_h: f32, script_bbox: &[f32
 }
 
 impl Seg {
-    pub(super) fn new(first: Run, bbox: [f32; 4], h: f32) -> Self {
-        Seg { first, extra: None, bbox, h }
+    pub(super) fn new(first: Run, bbox: [f32; 4], h: f32, ink: f32) -> Self {
+        Seg { first, extra: None, bbox, h, ink, barcode: false }
+    }
+
+    /// Whether this segment is a table cell padded with spaces towards `next`, the next cell on
+    /// its baseline: a report generator lays rows out in fixed-width fields this way (see
+    /// [`PADDED_FIELD`]).
+    pub(super) fn padded_towards(&self, next: &Seg, h: f32) -> bool {
+        let gap = next.bbox[0] - self.bbox[2];
+        self.ink.is_finite() && self.bbox[2] - self.ink >= h * PADDED_FIELD && (0.0..h * PADDED_REACH).contains(&gap)
     }
 
     pub(super) fn cy(&self) -> f32 {
@@ -95,6 +114,7 @@ impl Seg {
 
     pub(super) fn merge(&mut self, other: Seg) {
         self.extend_box(&other.bbox, other.h);
+        self.ink = self.ink.max(other.ink);
         let extra = self.extra.get_or_insert_with(Default::default);
         extra.more.push(other.first);
         if let Some(o) = other.extra {
@@ -102,6 +122,66 @@ impl Seg {
         }
     }
 }
+
+/// A barcode font (a QR or Aztec code on an invoice, as on every Mexican CFDI) draws its symbol as
+/// rows of glyphs stacked flush with no leading: at least this many rows ...
+const BARCODE_ROWS: usize = 4;
+/// ... of at least this many glyphs each.
+const BARCODE_ROW_GLYPHS: usize = 8;
+
+/// Mark the segments that are rows of a barcode drawn with a font (see [`barcode_rows`]). Text
+/// beside the code sits on the same baselines and would otherwise join its rows, so the code's
+/// rows and the text would interleave in reading order.
+pub(super) fn mark_barcode_rows(segs: &mut [Seg]) {
+    let rows: Vec<(usize, [f32; 4])> = segs.iter().map(|s| (if s.extra.is_none() { s.first.len() } else { 0 }, s.bbox)).collect();
+    for (s, barcode) in segs.iter_mut().zip(barcode_rows(&rows)) {
+        s.barcode = barcode;
+    }
+}
+
+/// Which of the rows of text `rows`, each as its glyph count and box, are rows of a barcode drawn
+/// with a font: runs of at least [`BARCODE_ROWS`] rows of one glyph count, height, left and right
+/// edge, each starting where the one above ends. Text set solid still has lines of different
+/// lengths and glyph counts.
+pub(super) fn barcode_rows(rows: &[(usize, [f32; 4])]) -> Vec<bool> {
+    // Positions to an eighth of a point: a barcode's rows are placed exactly.
+    let q = |v: f32| (v * 8.0).round() as i64;
+    let height = |bb: &[f32; 4]| bb[3] - bb[1];
+    let mut stacks: HashMap<(usize, i64, i64, i64), Vec<usize>> = HashMap::new();
+    for (k, (n, bb)) in rows.iter().enumerate() {
+        if *n >= BARCODE_ROW_GLYPHS && bb.iter().all(|v| v.is_finite()) {
+            stacks.entry((*n, q(bb[0]), q(bb[2]), q(height(bb)))).or_default().push(k);
+        }
+    }
+    let mut barcode = vec![false; rows.len()];
+    for stack in stacks.values_mut().filter(|stack| stack.len() >= BARCODE_ROWS) {
+        stack.sort_by(|&a, &b| rows[a].1[1].total_cmp(&rows[b].1[1]));
+        let mut start = 0;
+        for k in 1..=stack.len() {
+            let flush = stack.get(k).is_some_and(|&r| {
+                let (above, below) = (&rows[stack[k - 1]].1, &rows[r].1);
+                (below[1] - above[3]).abs() <= height(above) * 0.05
+            });
+            if !flush {
+                if k - start >= BARCODE_ROWS {
+                    for &r in &stack[start..k] {
+                        barcode[r] = true;
+                    }
+                }
+                start = k;
+            }
+        }
+    }
+    barcode
+}
+
+/// A segment whose box runs on past its last visible glyph by this many line heights of spaces is
+/// a padded table cell, and the next cell on its baseline belongs to the same row if it starts
+/// within [`PADDED_REACH`] line heights of the padding. Without this, a row whose padding stops
+/// short of the next cell reads that cell after the whole table, and a drag along the row selects
+/// everything between.
+const PADDED_FIELD: f32 = 2.0;
+const PADDED_REACH: f32 = 8.0;
 
 /// Two glyphs of different runs that overlap by more than this fraction of the line height collide.
 const RUN_COLLISION: f32 = 0.25;
@@ -764,4 +844,20 @@ pub(super) fn reverse_rtl(glyphs: &[&TextGlyph], anchor: &[usize], idx: &mut [us
             }
         }
     }
+}
+
+/// Most space between two runs on one baseline that still reads as one line, in heights of the
+/// taller run: a label and its value or table cells, and not two column lines that happen to share
+/// a baseline (a single-line paragraph in each column), whose gap spans most of a column.
+pub(super) const SAME_LINE_GAP: f32 = 8.0;
+
+/// Whether segment `s` continues the line of segment `p` to its right: their baselines (a fifth of
+/// the em box above its bottom, as `draw_glyph` builds it) lie within a fifth of the smaller
+/// height, whatever their sizes, and `s` starts no earlier than `p` ends and less than
+/// [`SAME_LINE_GAP`] heights after it.
+pub(super) fn same_line(p: &Seg, s: &Seg) -> bool {
+    let h = p.h.min(s.h);
+    let baseline = |seg: &Seg| seg.bbox[3] - 0.2 * seg.h;
+    let gap = s.bbox[0] - p.bbox[2];
+    (baseline(p) - baseline(s)).abs() < 0.2 * h && gap > -WORD_GAP * h && gap < SAME_LINE_GAP * p.h.max(s.h)
 }

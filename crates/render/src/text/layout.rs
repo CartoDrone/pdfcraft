@@ -1,6 +1,7 @@
 use super::device::{DIRECTION_TOLERANCE, Drawn, WORD_GAP};
 use super::order::{
-    NONE, REDRAW_CANDIDATES, Run, Scratch, Seg, fingerprint, is_script_on, measure_cluster_gaps, place_glyphs, redraws, restarts_run, reverse_rtl,
+    NONE, REDRAW_CANDIDATES, Run, SAME_LINE_GAP, Scratch, Seg, fingerprint, ink_of, is_script_on, mark_barcode_rows, measure_cluster_gaps,
+    place_glyphs, redraws, restarts_run, reverse_rtl, same_line,
 };
 use super::{HashMap, PageText, TextGlyph};
 
@@ -170,7 +171,8 @@ pub(super) fn union(a: &mut [f32; 4], b: &[f32; 4]) {
 /// Heuristics (documented so they can be tuned and tested; plan/architecture.md §8):
 /// 1. *Segments:* consecutive glyphs (content order) on one baseline with no column-sized gap.
 ///    A smaller glyph right next to the previous one (a sub- or superscript) stays in the segment.
-///    Segments on the same baseline that nearly touch are merged (text drawn out of order).
+///    Segments on the same baseline that nearly touch are merged (text drawn out of order), and so
+///    is a table cell padded with spaces with the next cell of its row (`PADDED_FIELD`).
 /// 2. *Blocks:* segments stacked with line-sized gaps and overlapping horizontally.
 /// 3. *Block order:* repeatedly take the top-most remaining block, preferring a block to its left
 ///    that overlaps it vertically (so columns read left, then right). A column goes on first (#3658):
@@ -182,14 +184,20 @@ pub(super) fn union(a: &mut [f32; 4], b: &[f32; 4]) {
 ///    Known limit: when a paragraph in the next column starts on the same line as the continuation
 ///    (text on a baseline grid), it counts as a row and the top-most rule applies, so the column
 ///    order of #3658 is lost there. Telling prose from a row in that case needs more evidence.
+///    The rows of a barcode drawn with a font (a QR or Aztec code) join no other text and are read
+///    after everything else, top to bottom.
 /// 4. Within a segment glyphs run left to right; runs of right-to-left script are reversed so the
-///    text comes out in logical order.
+///    text comes out in logical order. A block whose first line sits on the baseline of the line read
+///    just before it, to its right and less than [`SAME_LINE_GAP`] heights away, continues that line
+///    after a space (a label and its value, words drawn out of order or in another size). A block of
+///    several lines does so only after a one-line block narrower than [`SAME_LINE_GAP`] heights (a
+///    label): beside a wider one, or the last line of a column, it is the next column.
 pub fn layout(glyphs: Vec<TextGlyph>) -> PageText {
     let (order, line_of, space_before) = arrange(&glyphs);
     let mut slots: Vec<Option<TextGlyph>> = glyphs.into_iter().map(Some).collect();
     // Each glyph is emitted exactly once.
     let glyphs = order.iter().filter_map(|i| slots.get_mut(*i).and_then(Option::take)).collect();
-    PageText { glyphs, line_of, space_before }
+    PageText { glyphs, line_of, space_before, truncated: false }
 }
 
 /// [`layout`] as the reading order of indices into `glyphs`, with each one's line and word gap.
@@ -258,9 +266,10 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
             attach_mark(&glyphs, &mut anchor, i);
             s.first.end = i + 1;
             s.extend_box(&g, hi);
+            s.ink = s.ink.max(ink_of(glyphs[i]));
             furthest_progress = furthest_progress.max((g[0] - run_start_x).abs()).max((g[2] - run_start_x).abs());
         } else {
-            segs.push(Seg::new(Run { start: i, end: i + 1 }, g, hi));
+            segs.push(Seg::new(Run { start: i, end: i + 1 }, g, hi, ink_of(glyphs[i])));
             run_start_x = g[0];
             furthest_progress = 0.0;
         }
@@ -309,7 +318,8 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
         kept_runs
     };
     segs.truncate(retained);
-    // Merge same-baseline segments that nearly touch, then attach any remaining superscript or
+    mark_barcode_rows(&mut segs);
+    // Merge same-baseline segments that nearly touch, and a padded cell with the next of its row, then attach any remaining superscript or
     // subscript segments to the closest host line segment they sit on.
     let mut merged = true;
     while merged {
@@ -322,7 +332,8 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
                 let (sa, sb) = (&segs[a], &segs[b]);
                 let h = sa.h.min(sb.h);
                 let gap = (sb.bbox[0] - sa.bbox[2]).max(sa.bbox[0] - sb.bbox[2]);
-                if (sa.cy() - sb.cy()).abs() < h * 0.3 && (sa.h / sb.h - 1.0).abs() < 0.35 && gap < h * 1.2 {
+                let joined = (gap < h * 1.2 || sa.padded_towards(sb, h)) && sa.barcode == sb.barcode;
+                if (sa.cy() - sb.cy()).abs() < h * 0.3 && (sa.h / sb.h - 1.0).abs() < 0.35 && joined {
                     let sb = segs.remove(b);
                     let a = if b < a { a - 1 } else { a };
                     segs[a].merge(sb);
@@ -342,7 +353,10 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
                         }
                         let sa = &segs[a];
                         let gap = (sb.bbox[0] - sa.bbox[2]).max(sa.bbox[0] - sb.bbox[2]);
-                        sa.bbox[2] - sa.bbox[0] > sb.bbox[2] - sb.bbox[0] && gap < sa.h * 1.2 && is_script_on(&sa.bbox, sa.h, &sb.bbox, sb.h)
+                        sa.bbox[2] - sa.bbox[0] > sb.bbox[2] - sb.bbox[0]
+                            && gap < sa.h * 1.2
+                            && sa.barcode == sb.barcode
+                            && is_script_on(&sa.bbox, sa.h, &sb.bbox, sb.h)
                     })
                     .min_by(|&a1, &a2| (segs[a1].cy() - sb.cy()).abs().total_cmp(&(segs[a2].cy() - sb.cy()).abs()));
                 if let Some(a) = best_host {
@@ -369,7 +383,11 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
             let vgap = s.bbox[1] - last.bbox[3];
             let overlap = s.bbox[2].min(bb[2]) - s.bbox[0].max(bb[0]);
             let minw = (s.bbox[2] - s.bbox[0]).min(bb[2] - bb[0]).max(1.0);
-            vgap > -last.h * 0.5 && vgap < last.h.max(s.h) * 1.1 && overlap > minw * 0.3 && (last.h / s.h - 1.0).abs() < 0.6
+            vgap > -last.h * 0.5
+                && vgap < last.h.max(s.h) * 1.1
+                && overlap > minw * 0.3
+                && (last.h / s.h - 1.0).abs() < 0.6
+                && last.barcode == s.barcode
         });
         match target {
             Some(b) => {
@@ -382,7 +400,10 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
     }
 
     // 3. Block order.
-    let mut remaining: Vec<usize> = (0..blocks.len()).collect();
+    // A barcode drawn with a font is a picture, not text to read: it comes after the page's text
+    // and does not hold up the column beside it.
+    let (mut remaining, barcodes): (Vec<usize>, Vec<usize>) =
+        (0..blocks.len()).partition(|&b| blocks[b].0.first().and_then(|&s| segs.get(s)).is_none_or(|s| !s.barcode));
     let mut block_order: Vec<usize> = Vec::with_capacity(blocks.len());
     // A block to the left of `cb` that shares at least half the height of the shorter one: it reads first.
     let beside_left = |cb: &[f32; 4], lb: &[f32; 4]| {
@@ -445,6 +466,7 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
         remaining.retain(|r| *r != pick);
         block_order.push(pick);
     }
+    block_order.extend(barcodes);
 
     // 4. Emit each segment in block order. Its glyphs are placed here, into scratch that every segment reuses, and
     // appended straight to the output. Blocks and their order use only segment boxes, so placement can wait until now.
@@ -456,8 +478,10 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
     // `spaces[w]`: a word gap left of the w-th glyph of the segment, by position on the line, not by drawing order
     // (#1062). Reused by every segment.
     let mut spaces: Vec<bool> = Vec::new();
+    // The segment emitted last, whether it had right-to-left text, and whether its block is that one line.
+    let mut last: Option<(usize, bool, bool)> = None;
     for b in block_order {
-        for &si in &blocks[b].0 {
+        for (k, &si) in blocks[b].0.iter().enumerate() {
             place_glyphs(&glyphs, &height, &segs[si], &mut sc);
             let h = segs[si].h;
             measure_cluster_gaps(&glyphs, &mut sc);
@@ -501,7 +525,13 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
                 let tight_cluster = (loose_sign(pt) || loose_sign(ct)) && gap < h * 0.6;
                 let run_start = sc.breaks.binary_search(&c).is_ok();
                 if let Some(space) = spaces.get_mut(w + 1) {
-                    *space = (gap > threshold || run_start) && !cjk && !tight_cluster && !pt.trim().is_empty() && !ct.trim().is_empty();
+                    *space = (gap > threshold || run_start)
+                        && !cjk
+                        && !tight_cluster
+                        && !pt.trim().is_empty()
+                        && !ct.trim().is_empty()
+                        && !pt.ends_with(char::is_whitespace)
+                        && !ct.starts_with(char::is_whitespace);
                 }
             }
             // Right-to-left spans are reversed (visual → logical) with their gaps, and only then is a second copy made.
@@ -512,13 +542,52 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
                 reverse_rtl(&glyphs, &sc.anchor, &mut sc.logical, &mut spaces);
             }
             let idx: &[usize] = if has_rtl { &sc.logical } else { &sc.placed };
+            let joined = joins_line(&segs, last, si, k == 0, blocks[b].0.len() > 1, has_rtl);
+            let start = order.len();
             order.extend_from_slice(idx);
-            line_of.resize(order.len(), line);
-            // `spaces[0]` stays false: the first glyph of a segment never takes a space.
+            // `spaces[0]` stays false: the first glyph of a segment never takes a space, unless it joins a line.
             space_before.extend(spaces.iter().take(idx.len()));
             space_before.resize(order.len(), false);
-            line += 1;
+            line = put_on_line(&mut line_of, &mut space_before, start..order.len(), line, &segs[si], joined);
+            last = Some((si, has_rtl, blocks[b].0.len() == 1));
         }
     }
     (order.into_iter().map(|i| kept[i]).collect(), line_of, space_before)
+}
+
+/// Puts the reading-order glyphs `glyphs` of segment `seg` on their line: `line`, or the line
+/// before it when `seg` continues the line of `joined` (see [`joins_line`]), with a space before
+/// its first glyph when the two are a word gap apart. Returns the line the next segment starts on.
+fn put_on_line(line_of: &mut Vec<u32>, space_before: &mut [bool], glyphs: std::ops::Range<usize>, line: u32, seg: &Seg, joined: Option<&Seg>) -> u32 {
+    let Some(p) = joined else {
+        line_of.resize(glyphs.end, line);
+        return line.saturating_add(1);
+    };
+    line_of.resize(glyphs.end, line.saturating_sub(1));
+    if let Some(space) = space_before.get_mut(glyphs.start) {
+        *space = seg.bbox[0] - p.bbox[2] > WORD_GAP * p.h.min(seg.h);
+    }
+    line
+}
+
+/// The segment read just before (`last`, with whether it had right-to-left text) whose line segment
+/// `si` goes on, when `si` is the first line of its block (`first`) and sits on that line's baseline
+/// to its right (a label and its value, a word drawn out of order or set in another size).
+/// Same-baseline segments are always in different blocks. A column of several lines is read after
+/// the column to its left ends, so their lines don't meet. A paragraph of several lines that starts
+/// beside a line as wide as [`SAME_LINE_GAP`] heights or more is the next column, not that line's
+/// value, so it starts a line of its own; only a narrower line that is a block of its own (a label)
+/// takes it: the short last line of a column of several lines is no label (review on #4468). One-line
+/// paragraphs of two columns that share a baseline cannot be told from a table row, and are further
+/// apart than [`same_line`] allows unless the left one fills its column. Right-to-left lines are
+/// left alone: their blocks still read left first. A row of a barcode drawn with a font joins no
+/// line of text, nor text a code row.
+fn joins_line(segs: &[Seg], last: Option<(usize, bool, bool)>, si: usize, first: bool, paragraph: bool, has_rtl: bool) -> Option<&Seg> {
+    let (p, p_rtl, p_alone) = last?;
+    if !first || p_rtl || has_rtl {
+        return None;
+    }
+    let (p, s) = (segs.get(p)?, segs.get(si)?);
+    let label = p_alone && p.bbox[2] - p.bbox[0] < SAME_LINE_GAP * p.h;
+    (same_line(p, s) && (!paragraph || label) && p.barcode == s.barcode).then_some(p)
 }

@@ -2136,6 +2136,37 @@ fn the_advertised_redact_mark_schema_offers_every_pattern() {
     }
 }
 
+#[test]
+fn the_advertised_redact_mark_schema_offers_every_pattern_review_regression_1() {
+    let def = tools().into_iter().find(|t| t.name == "redact_mark").unwrap();
+    let description = def.description;
+    assert!(description.contains("ipv4"), "the description must name ipv4: {description}");
+    assert!(description.contains("ipv6"), "the description must name ipv6: {description}");
+    let advertised: Vec<&str> = def.input_schema["properties"]["pattern"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(advertised.contains(&"ipv4"), "the advertised pattern enum must offer ipv4: {advertised:?}");
+    assert!(advertised.contains(&"ipv6"), "the advertised pattern enum must offer ipv6: {advertised:?}");
+
+    let dir = workdir("redact-ipv6-regression-1");
+    std::fs::write(
+        dir.join("addresses.txt"),
+        "valid ::1\nvalid ::\nvalid ::ffff:192.168.0.1\nvalid 1:2:3:4:5:6:7:8\nvalid ::1:2:3:4:5:6:7\nembedded xfe80::1\nembedded fe80::1é\ntoomany ::1:2:3:4:5:6:7:8\ntoomany 1:2:3:4:5:6:7:8::\n",
+    )
+    .unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_create", json!({ "from": "text", "path": "addresses.txt" }))["doc"].as_u64().unwrap();
+    let marked = ok(&mut a, "redact_mark", json!({ "doc": doc, "pattern": "ipv6" }));
+    assert_eq!(marked["marked"], 5, "only the five valid addresses are marked: {marked}");
+    assert_eq!(ok(&mut a, "redact_apply", json!({ "doc": doc }))["applied"], 5);
+    let text = page_text(&mut a, doc)[0].clone();
+    assert!(text.contains("xfe80::1"), "an address embedded after a word character stays: {text:?}");
+    assert!(text.contains("fe80::1é"), "an address embedded before a word character stays: {text:?}");
+    assert!(text.contains("::1:2:3:4:5:6:7:8"), "eight groups with a leading :: stays: {text:?}");
+    assert!(text.contains("1:2:3:4:5:6:7:8::"), "eight groups with a trailing :: stays: {text:?}");
+    assert!(!text.contains("192.168.0.1"), "the IPv4 tail is removed with its IPv6 address: {text:?}");
+    assert!(!text.contains("168.0.1"), "no part of the IPv4 tail is left behind: {text:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(feature = "mcp")]
 #[test]
 fn mcp_compact_lists_the_core_tools_and_two_meta_tools() {
@@ -13590,6 +13621,48 @@ fn repeated_xfa_print_buttons_work_through_tools_and_after_reopen() {
             assert_eq!(out["requests"], json!([{ "print": true }]), "{out}");
             assert_eq!(out["alerts"], json!([]));
         }
+    };
+    check(&mut a, doc);
+    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "saved.pdf" }));
+    ok(&mut a, "doc_close", json!({ "doc": doc }));
+    let doc = ok(&mut a, "doc_open", json!({ "path": "saved.pdf" }))["doc"].as_u64().unwrap();
+    check(&mut a, doc);
+}
+
+/// A globally bound field (`<bind match="global"/>`) a master page repeats on every page shows
+/// one value: form_fill into one copy fills them all, on the pages and after saving and
+/// reopening (#5485).
+#[test]
+fn filling_one_copy_of_a_global_xfa_field_fills_every_copy_through_tools() {
+    let dir = workdir("xfa-global-copies");
+    let template = pdfcraft_xfa::fixtures::repeated_print_button_template().replace(
+        "</pageArea>",
+        r#"<field name="client" x="200pt" y="24pt" w="200pt" h="25pt"><ui><textEdit/></ui><bind match="global"/></field></pageArea>"#,
+    );
+    std::fs::write(dir.join("global.pdf"), pdfcraft_xfa::fixtures::shell(&template)).unwrap();
+    let mut a = auto(&dir).with_xfa_time_scale(100);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "global.pdf" }))["doc"].as_u64().unwrap();
+    // The copies: the text fields that aren't a page's own note.
+    let copies = |a: &mut Automation, doc| -> Vec<serde_json::Value> {
+        let fields = ok(a, "form_fields", json!({ "doc": doc }));
+        fields["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["type"] == "text" && !f["name"].as_str().unwrap().starts_with("note"))
+            .cloned()
+            .collect()
+    };
+    let before = copies(&mut a, doc);
+    assert_eq!(before.iter().map(|f| f["page"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3], "{before:?}");
+    let mut values = serde_json::Map::new();
+    values.insert(before[1]["name"].as_str().unwrap().into(), json!("Ada Lovelace"));
+    ok(&mut a, "form_fill", json!({ "doc": doc, "values": values }));
+    let check = |a: &mut Automation, doc| {
+        let after = copies(a, doc);
+        assert!(after.iter().all(|f| f["value"] == "Ada Lovelace"), "{after:?}");
+        let found = ok(a, "text_find", json!({ "doc": doc, "query": "Ada Lovelace" }));
+        assert_eq!(found["count"], 3, "every page shows it: {found}");
     };
     check(&mut a, doc);
     ok(&mut a, "doc_save", json!({ "doc": doc, "path": "saved.pdf" }));
